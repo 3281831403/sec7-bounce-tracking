@@ -33,9 +33,11 @@ def _norm_origin(value):
     scheme, sep, rest = value.strip().partition("://")
     if not sep or scheme.lower() != "https" or not rest:
         raise ValueError("invalid url")
-    if "?" in rest or "#" in rest:
+    authority = rest
+    for mark in ("/", "?", "#"):
+        authority = authority.split(mark, 1)[0]
+    if not authority:
         raise ValueError("invalid url")
-    authority = rest.split("/", 1)[0]
     if "@" in authority:
         raise ValueError("invalid url")
     host, colon, port = authority.partition(":")
@@ -57,7 +59,7 @@ def _norm_origin(value):
 def site_of(origin):
     """Reduce one origin to its site key, ignoring the port."""
     normalised = _norm_origin(origin)
-    host = normalised.split("://", 1)[1]
+    host = normalised.split("://", 1)[1].partition(":")[0]
     labels = host.split(".")
     site = ".".join(labels[-2:]) if len(labels) > 2 else host
     return "https://" + site
@@ -70,15 +72,13 @@ def parse_nav(raw):
     parts = raw.split("|")
     if len(parts) < 2:
         raise ValueError("invalid navigation")
-    text = parts[0].strip()
-    for mark in ("?", "#"):
-        text = text.split(mark, 1)[0]
-    url = text.strip()
+    url = _norm_origin(parts[0].strip())
     stamp = parts[1].strip()
     if not (stamp.isascii() and stamp.isdigit()):
         raise ValueError("invalid navigation")
-    seen = {}
     warnings = []
+    seen = set()
+    gesture = False
     for part in parts[2:]:
         part = part.strip()
         if not part:
@@ -90,13 +90,16 @@ def parse_nav(raw):
         if field not in NAV_PARAMS:
             warnings.append("unknown:" + field)
             continue
-        seen[field] = value.strip()
-    gesture = False
-    if "gesture" in seen:
-        text = seen["gesture"]
-        if text in ("1", "true"):
+        if field in seen:
+            warnings.append("duplicate:" + field)
+            continue
+        seen.add(field)
+        text = value.strip()
+        if text == "1":
             gesture = True
-        elif text != "0":
+        elif text == "0":
+            gesture = False
+        else:
             warnings.append("gesture-invalid")
     return {
         "url": url,
@@ -137,14 +140,16 @@ def classify(chain):
     if not isinstance(chain, (list, tuple)):
         raise ValueError("invalid chain")
     navs = [parse_nav(item) if isinstance(item, str) else dict(item) for item in chain]
-    if len(navs) < 2:
+    if len(navs) < MIN_CHAIN:
         return {"bounce": False, "tracker": "", "codes": ["chain-too-short"]}
     for index in range(1, len(navs) - 1):
         before = navs[index - 1]["site"]
         middle = navs[index]["site"]
         after = navs[index + 1]["site"]
-        if after == before:
+        if middle != before and after == before:
             codes = ["cross-site-bounce"]
+            if not navs[index].get("gesture"):
+                codes.append("no-interaction")
             return {"bounce": True, "tracker": middle, "codes": sorted(codes)}
     return {"bounce": False, "tracker": "", "codes": ["no-bounce"]}
 
@@ -174,6 +179,21 @@ def assess(state, chain, now):
             "codes": list(verdict["codes"]),
         }
     tracker = verdict["tracker"]
+    if tracker in state["storage"]:
+        return {
+            "state": _copy(state),
+            "tracker": tracker,
+            "action": "exempt",
+            "codes": sorted(verdict["codes"] + ["exempt-storage"]),
+        }
+    deadline = state["activations"].get(tracker)
+    if deadline is not None and not _is_stale(deadline, now):
+        return {
+            "state": _copy(state),
+            "tracker": tracker,
+            "action": "exempt",
+            "codes": sorted(verdict["codes"] + ["exempt-activation"]),
+        }
     new = _copy(state)
     new["trackers"][tracker] = new["trackers"].get(tracker, 0) + 1
     return {
@@ -192,7 +212,7 @@ def advance(state, now):
     new = _copy(state)
     dropped = []
     for site in sorted(new["activations"]):
-        if new["activations"][site] <= now:
+        if _is_stale(new["activations"][site], now):
             del new["activations"][site]
             dropped.append(site)
     return {"state": new, "dropped": tuple(dropped)}
