@@ -27,13 +27,15 @@ def _valid_host(host):
     return True
 
 
-def _norm_origin(value):
+def _split_origin(value):
     if not isinstance(value, str):
         raise ValueError("invalid url")
     scheme, sep, rest = value.strip().partition("://")
     if not sep or scheme.lower() != "https" or not rest:
         raise ValueError("invalid url")
-    if "?" in rest or "#" in rest:
+    # Query and fragment are dropped before anything is keyed.
+    rest = rest.split("#", 1)[0].split("?", 1)[0]
+    if not rest:
         raise ValueError("invalid url")
     authority = rest.split("/", 1)[0]
     if "@" in authority:
@@ -43,21 +45,25 @@ def _norm_origin(value):
     if not _valid_host(host):
         raise ValueError("invalid url")
     if not colon:
-        return "https://" + host
+        return host, None
     if not (port.isascii() and port.isdigit()):
         raise ValueError("invalid url")
     number = int(port)
     if not 0 < number < 65536:
         raise ValueError("invalid url")
-    if number == 443:
+    return host, number
+
+
+def _norm_origin(value):
+    host, port = _split_origin(value)
+    if port is None or port == 443:
         return "https://" + host
-    return "https://" + host + ":" + str(number)
+    return "https://" + host + ":" + str(port)
 
 
 def site_of(origin):
     """Reduce one origin to its site key, ignoring the port."""
-    normalised = _norm_origin(origin)
-    host = normalised.split("://", 1)[1]
+    host, _port = _split_origin(origin)
     labels = host.split(".")
     site = ".".join(labels[-2:]) if len(labels) > 2 else host
     return "https://" + site
@@ -70,15 +76,13 @@ def parse_nav(raw):
     parts = raw.split("|")
     if len(parts) < 2:
         raise ValueError("invalid navigation")
-    text = parts[0].strip()
-    for mark in ("?", "#"):
-        text = text.split(mark, 1)[0]
-    url = text.strip()
+    url = _norm_origin(parts[0].strip())
     stamp = parts[1].strip()
     if not (stamp.isascii() and stamp.isdigit()):
         raise ValueError("invalid navigation")
-    seen = {}
     warnings = []
+    first_value = {}
+    counts = {}
     for part in parts[2:]:
         part = part.strip()
         if not part:
@@ -90,13 +94,20 @@ def parse_nav(raw):
         if field not in NAV_PARAMS:
             warnings.append("unknown:" + field)
             continue
-        seen[field] = value.strip()
+        counts[field] = counts.get(field, 0) + 1
+        if field not in first_value:
+            first_value[field] = value.strip()
+    for field, count in counts.items():
+        if count > 1:
+            warnings.append("duplicate:" + field)
     gesture = False
-    if "gesture" in seen:
-        text = seen["gesture"]
-        if text in ("1", "true"):
+    if "gesture" in first_value:
+        text = first_value["gesture"]
+        if text == "1":
             gesture = True
-        elif text != "0":
+        elif text == "0":
+            gesture = False
+        else:
             warnings.append("gesture-invalid")
     return {
         "url": url,
@@ -137,14 +148,16 @@ def classify(chain):
     if not isinstance(chain, (list, tuple)):
         raise ValueError("invalid chain")
     navs = [parse_nav(item) if isinstance(item, str) else dict(item) for item in chain]
-    if len(navs) < 2:
+    if len(navs) < MIN_CHAIN:
         return {"bounce": False, "tracker": "", "codes": ["chain-too-short"]}
     for index in range(1, len(navs) - 1):
         before = navs[index - 1]["site"]
         middle = navs[index]["site"]
         after = navs[index + 1]["site"]
-        if after == before:
+        if middle != before and after == before:
             codes = ["cross-site-bounce"]
+            if not navs[index]["gesture"]:
+                codes.append("no-interaction")
             return {"bounce": True, "tracker": middle, "codes": sorted(codes)}
     return {"bounce": False, "tracker": "", "codes": ["no-bounce"]}
 
@@ -174,6 +187,22 @@ def assess(state, chain, now):
             "codes": list(verdict["codes"]),
         }
     tracker = verdict["tracker"]
+    # Exemptions are checked in order and, like a non-bounce, leave no trace.
+    if tracker in state["storage"]:
+        return {
+            "state": _copy(state),
+            "tracker": tracker,
+            "action": "exempt",
+            "codes": sorted(verdict["codes"] + ["exempt-storage"]),
+        }
+    deadline = state["activations"].get(tracker)
+    if deadline is not None and not _is_stale(deadline, now):
+        return {
+            "state": _copy(state),
+            "tracker": tracker,
+            "action": "exempt",
+            "codes": sorted(verdict["codes"] + ["exempt-activation"]),
+        }
     new = _copy(state)
     new["trackers"][tracker] = new["trackers"].get(tracker, 0) + 1
     return {
@@ -192,7 +221,7 @@ def advance(state, now):
     new = _copy(state)
     dropped = []
     for site in sorted(new["activations"]):
-        if new["activations"][site] <= now:
+        if _is_stale(new["activations"][site], now):
             del new["activations"][site]
             dropped.append(site)
     return {"state": new, "dropped": tuple(dropped)}
